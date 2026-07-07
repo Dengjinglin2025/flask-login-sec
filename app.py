@@ -1,0 +1,241 @@
+from flask import Flask, render_template, request, redirect, url_for, session
+from datetime import timedelta, datetime
+from flask_wtf.csrf import CSRFProtect
+import time
+import hashlib
+import secrets
+import logging
+import os
+
+app = Flask(__name__)
+app.secret_key = secrets.token_hex(32)   # 64字符安全随机密钥，每次启动不同
+
+# ========== CSRF 保护 ==========
+csrf = CSRFProtect(app)
+
+# ========== 会话配置 ==========
+# 设置会话永久有效期为30分钟，闲置超时自动失效
+app.config["PERMANENT_SESSION_LIFETIME"] = timedelta(minutes=30)
+
+# ========== 登录审计日志 ==========
+LOG_DIR = os.path.dirname(os.path.abspath(__file__))
+LOG_FILE = os.path.join(LOG_DIR, "login_audit.log")
+
+audit_logger = logging.getLogger("login_audit")
+audit_logger.setLevel(logging.INFO)
+# 防止重复添加handler
+if not audit_logger.handlers:
+    file_handler = logging.FileHandler(LOG_FILE, encoding="utf-8")
+    file_handler.setFormatter(
+        logging.Formatter("%(asctime)s | %(message)s", datefmt="%Y-%m-%d %H:%M:%S")
+    )
+    audit_logger.addHandler(file_handler)
+
+
+def write_audit_log(client_ip, username, result, detail=""):
+    """写入一条登录审计日志
+    日志格式：时间 | 客户端IP | 用户名 | 结果 | 详情
+    结果取值：SUCCESS / FAIL / LOCKED_IP / LOCKED_ACCT / RATE_LIMIT
+    """
+    audit_logger.info("%s | %s | %s | %s", client_ip, username, result, detail)
+
+
+# ========== 获取真实客户端IP（兼容反向代理） ==========
+def get_client_ip():
+    """
+    优先从 X-Forwarded-For 取真实客户端IP（兼容Nginx等反向代理），
+    其次尝试 X-Real-IP，
+    最后回退到 request.remote_addr。
+    X-Forwarded-For 格式: "client_ip, proxy1_ip, proxy2_ip"
+    取最左侧第一个IP即为真实客户端。
+    """
+    # 优先检查 X-Forwarded-For
+    xff = request.headers.get("X-Forwarded-For")
+    if xff:
+        # 取逗号分隔的第一个IP
+        client_ip = xff.split(",")[0].strip()
+        if client_ip:
+            return client_ip
+    # 其次检查 X-Real-IP
+    xri = request.headers.get("X-Real-IP")
+    if xri:
+        return xri.strip()
+    # 最后回退到直连IP
+    return request.remote_addr or "0.0.0.0"
+
+
+# ========== 带随机盐的SHA256密码加密 ==========
+def hash_password(password):
+    """生成随机16字节盐值，返回 salt$sha256hex 格式的密码哈希"""
+    salt = secrets.token_hex(16)          # 32字符随机盐
+    hashed = hashlib.sha256((salt + password).encode()).hexdigest()
+    return f"{salt}${hashed}"
+
+def verify_password(password, stored):
+    """从存储的 salt$sha256hex 中提取盐值，验证密码"""
+    if "$" not in stored:
+        return False
+    salt, stored_hash = stored.split("$", 1)
+    return hashlib.sha256((salt + password).encode()).hexdigest() == stored_hash
+
+# 密码以 随机盐$SHA256 格式存储，抵御彩虹表攻击
+USERS = {
+    "admin": {
+        "username": "admin",
+        "password": hash_password("admin123"),
+        "role": "admin",
+        "email": "admin@example.com",
+        "phone": "13800138000",
+        "balance": 99999
+    },
+    "alice": {
+        "username": "alice",
+        "password": hash_password("alice2025"),
+        "role": "user",
+        "email": "alice@example.com",
+        "phone": "13900139001",
+        "balance": 100
+    }
+}
+
+# ========== 风控配置 ==========
+# IP级别风控
+ip_blacklist = {}
+# 账号级别风控（防止代理IP池绕过IP锁爆破同一账号）
+account_blacklist = {}
+
+MAX_ERROR_COUNT = 5    # 最多输错5次
+LOCK_TIME = 15 * 60    # 锁定15分钟，单位秒
+MIN_REQUEST_GAP = 1    # 两次登录请求最少间隔1秒，防止狂发包
+
+
+# ========== IP级别风控函数 ==========
+def is_ip_locked(client_ip):
+    now = time.time()
+    ip_data = ip_blacklist.get(client_ip, {})
+    lock_end = ip_data.get("lock_end_time", 0)
+    return now < lock_end
+
+def is_request_too_fast(client_ip):
+    now = time.time()
+    ip_data = ip_blacklist.get(client_ip, {})
+    last_time = ip_data.get("last_submit_time", 0)
+    return now - last_time < MIN_REQUEST_GAP
+
+
+# ========== 账号级别风控函数 ==========
+def is_account_locked(username):
+    now = time.time()
+    acct_data = account_blacklist.get(username, {})
+    lock_end = acct_data.get("lock_end_time", 0)
+    return now < lock_end
+
+
+@app.route("/")
+def index():
+    username = session.get("username")
+    user_info = None
+    if username and username in USERS:
+        user_info = USERS[username]
+    return render_template("index.html", user=user_info)
+
+
+@app.route("/login", methods=["GET", "POST"])
+def login():
+    # 获取真实客户端IP（兼容反向代理场景）
+    client_ip = get_client_ip()
+    now_time = time.time()
+
+    # 第一层拦截：IP被锁定直接拒绝
+    if is_ip_locked(client_ip):
+        write_audit_log(client_ip, "-", "LOCKED_IP", "IP被锁定拒绝访问")
+        return "登录尝试次数超限，该IP已锁定15分钟", 403
+
+    # 第二层拦截：短时间重复提交，禁止发包
+    if is_request_too_fast(client_ip):
+        write_audit_log(client_ip, "-", "RATE_LIMIT", "请求频率超限被拦截")
+        return "操作过于频繁，请等待1秒后重试", 403
+
+    # 初始化该IP的记录信息
+    if client_ip not in ip_blacklist:
+        ip_blacklist[client_ip] = {
+            "error_num": 0,
+            "lock_end_time": 0,
+            "last_submit_time": now_time
+        }
+    # 更新本次提交时间
+    ip_blacklist[client_ip]["last_submit_time"] = now_time
+
+    if request.method == "POST":
+        username = request.form.get("username", "").strip()
+        password = request.form.get("password", "")
+
+        # ---- 第三层拦截：账号级别锁定 ----
+        # 在验证密码之前检查账号是否已被锁定
+        if is_account_locked(username):
+            write_audit_log(client_ip, username, "LOCKED_ACCT", "账号被锁定拒绝访问")
+            return "该账号已被锁定，请15分钟后再试", 403
+
+        # 初始化该账号的风控记录
+        if username not in account_blacklist:
+            account_blacklist[username] = {
+                "error_num": 0,
+                "lock_end_time": 0
+            }
+
+        # 使用带盐SHA256校验密码
+        if username in USERS and verify_password(password, USERS[username]["password"]):
+            # 登录成功：清空IP记录 + 账号记录
+            if client_ip in ip_blacklist:
+                del ip_blacklist[client_ip]
+            if username in account_blacklist:
+                del account_blacklist[username]
+            # 标记会话为永久的（受 PERMANENT_SESSION_LIFETIME 约束，闲置30分钟自动过期）
+            session.permanent = True
+            session["username"] = username
+            user_info = USERS[username]
+            # 记录成功登录日志
+            write_audit_log(client_ip, username, "SUCCESS", "密码校验通过")
+            return render_template("index.html", user=user_info)
+        # 账号密码错误
+        else:
+            # 双重计数：IP记录 + 账号记录 同时递增
+            ip_blacklist[client_ip]["error_num"] += 1
+            account_blacklist[username]["error_num"] += 1
+
+            ip_locked = False
+            acct_locked = False
+
+            # IP级：错误达到5次，锁定该IP
+            if ip_blacklist[client_ip]["error_num"] >= MAX_ERROR_COUNT:
+                ip_blacklist[client_ip]["lock_end_time"] = now_time + LOCK_TIME
+                ip_locked = True
+
+            # 账号级：错误达到5次，锁定该账号（无论来源IP）
+            if account_blacklist[username]["error_num"] >= MAX_ERROR_COUNT:
+                account_blacklist[username]["lock_end_time"] = now_time + LOCK_TIME
+                acct_locked = True
+
+            # 记录失败日志（附带错误次数和锁定状态）
+            ip_err = ip_blacklist[client_ip]["error_num"]
+            acct_err = account_blacklist[username]["error_num"]
+            detail = (
+                f"密码错误 (IP已错{ip_err}次{'·已锁定' if ip_locked else ''}"
+                f", 账号已错{acct_err}次{'·已锁定' if acct_locked else ''})"
+            )
+            write_audit_log(client_ip, username, "FAIL", detail)
+
+            return render_template("login.html", error="用户名或密码错误，请重试")
+
+    return render_template("login.html")
+
+
+@app.route("/logout")
+def logout():
+    # 清空全部会话数据，彻底登出
+    session.clear()
+    return redirect("/")
+
+
+if __name__ == "__main__":
+    app.run(debug=False, host="0.0.0.0", port=5000)
