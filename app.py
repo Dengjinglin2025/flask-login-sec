@@ -16,6 +16,7 @@ csrf = CSRFProtect(app)
 # ========== 会话配置 ==========
 # 设置会话永久有效期为30分钟，闲置超时自动失效
 app.config["PERMANENT_SESSION_LIFETIME"] = timedelta(minutes=30)
+app.config["SESSION_PERMANENT"] = True
 
 # ========== 登录审计日志 ==========
 LOG_DIR = os.path.dirname(os.path.abspath(__file__))
