@@ -13,6 +13,7 @@
                 <li><span class="info-label">余额：</span>{{ user.balance }}</li>
             </ul>
         </div>
+
         <a href="/logout" class="btn btn-primary">退出登录</a>
     {% else %}
         <h2 class="card-title">请先登录</h2>
@@ -20,4 +21,43 @@
         <a href="/login" class="btn btn-primary">前往登录</a>
     {% endif %}
 </div>
+
+{% if search_results is not none %}
+<div class="card">
+    <h3 style="margin-bottom: 12px;">用户搜索</h3>
+    <form method="GET" action="/search" class="login-form" style="margin-bottom: 16px;">
+        <div class="form-group" style="display: flex; gap: 10px;">
+            <input type="text" id="keyword" name="keyword" placeholder="输入用户名或邮箱搜索" value="{{ keyword or '' }}" style="flex: 1; padding: 10px 12px; border: 1px solid #ddd; border-radius: 6px; font-size: 14px; outline: none;">
+            <button type="submit" class="btn btn-primary" style="white-space: nowrap;">搜索</button>
+        </div>
+    </form>
+
+    <div style="margin-top: 4px;">
+        {% if search_results|length > 0 %}
+            <table style="width: 100%; border-collapse: collapse; font-size: 14px;">
+                <thead>
+                    <tr style="background-color: #f5f7fa;">
+                        <th style="padding: 10px 12px; text-align: left; border-bottom: 2px solid #ddd;">ID</th>
+                        <th style="padding: 10px 12px; text-align: left; border-bottom: 2px solid #ddd;">用户名</th>
+                        <th style="padding: 10px 12px; text-align: left; border-bottom: 2px solid #ddd;">邮箱</th>
+                        <th style="padding: 10px 12px; text-align: left; border-bottom: 2px solid #ddd;">手机</th>
+                    </tr>
+                </thead>
+                <tbody>
+                    {% for row in search_results %}
+                    <tr>
+                        <td style="padding: 8px 12px; border-bottom: 1px solid #f0f0f0;">{{ row[0] }}</td>
+                        <td style="padding: 8px 12px; border-bottom: 1px solid #f0f0f0;">{{ row[1] }}</td>
+                        <td style="padding: 8px 12px; border-bottom: 1px solid #f0f0f0;">{{ row[2] }}</td>
+                        <td style="padding: 8px 12px; border-bottom: 1px solid #f0f0f0;">{{ row[3] }}</td>
+                    </tr>
+                    {% endfor %}
+                </tbody>
+            </table>
+        {% else %}
+            <div class="info-text" style="text-align: center; padding: 20px 0; color: #888;">无搜索结果</div>
+        {% endif %}
+    </div>
+</div>
+{% endif %}
 {% endblock %}

@@ -6,6 +6,8 @@ import hashlib
 import secrets
 import logging
 import os
+import sqlite3
+import re
 
 app = Flask(__name__)
 app.secret_key = secrets.token_hex(32)   # 64字符安全随机密钥，每次启动不同
@@ -108,6 +110,57 @@ account_blacklist = {}
 MAX_ERROR_COUNT = 5    # 最多输错5次
 LOCK_TIME = 15 * 60    # 锁定15分钟，单位秒
 MIN_REQUEST_GAP = 1    # 两次登录请求最少间隔1秒，防止狂发包
+
+
+# ========== SQLite 数据库初始化 ==========
+def init_db():
+    """初始化SQLite数据库，创建users表并插入默认用户"""
+    os.makedirs("data", exist_ok=True)
+    db_path = os.path.join("data", "users.db")
+    conn = sqlite3.connect(db_path)
+    cursor = conn.cursor()
+    cursor.execute("""
+        CREATE TABLE IF NOT EXISTS users (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            username TEXT UNIQUE NOT NULL,
+            password TEXT NOT NULL,
+            email TEXT,
+            phone TEXT
+        )
+    """)
+    # 插入默认用户，使用 INSERT OR IGNORE 防止重复插入
+    cursor.execute("INSERT OR IGNORE INTO users (username, password, email, phone) VALUES (?, ?, ?, ?)",
+                   ("admin", "admin123", "admin@example.com", "13800138000"))
+    cursor.execute("INSERT OR IGNORE INTO users (username, password, email, phone) VALUES (?, ?, ?, ?)",
+                   ("alice", "alice2025", "alice@example.com", "13900139001"))
+    conn.commit()
+    conn.close()
+    print("[init_db] 数据库初始化完成：data/users.db")
+
+
+# ========== 辅助防护：基础危险字符/关键字过滤 ==========
+# 仅为辅助防护，不能替代参数化查询 — 防御 SQL 注入的根本手段是参数化查询
+def sanitize_input(value):
+    """
+    过滤典型的 SQL 注入特征字符和关键字。
+    仅为辅助防护，不能替代参数化查询。
+    参数化查询才是防御 SQL 注入的根本方案。
+    """
+    if not isinstance(value, str):
+        return value
+    value_lower = value.lower()
+    # 拦截危险关键字（仅辅助，不可信赖）
+    dangerous_keywords = [
+        "union", "select", "insert", "drop", "delete", "update",
+        "alter", "create", "truncate", "exec", "execute",
+        "or", "and", "where", "from", "into"
+    ]
+    for kw in dangerous_keywords:
+        # 检查关键字是否作为独立单词出现（前后有非字母数字字符或边界）
+        pattern = r'(?<![a-z0-9])' + re.escape(kw) + r'(?![a-z0-9])'
+        if re.search(pattern, value_lower, re.IGNORECASE):
+            raise ValueError(f"检测到危险的 SQL 关键字：{kw}")
+    return value
 
 
 # ========== IP级别风控函数 ==========
@@ -238,5 +291,84 @@ def logout():
     return redirect("/")
 
 
+@app.route("/register", methods=["GET", "POST"])
+def register():
+    """用户注册路由（已修复：使用参数化查询替代f-string拼接）"""
+    if request.method == "POST":
+        username = request.form.get("username", "").strip()
+        password = request.form.get("password", "")
+        email = request.form.get("email", "").strip()
+        phone = request.form.get("phone", "").strip()
+
+        # 【辅助防护层1】危险字符/关键字过滤（仅为辅助防护，不能替代参数化查询）
+        try:
+            for field in [username, password, email, phone]:
+                sanitize_input(field)
+        except ValueError as e:
+            return render_template("register.html", error=f"输入包含非法字符：{e}")
+
+        # 【根本修复】使用 ? 占位符参数化查询，彻底隔离 SQL 语句结构与用户输入数据
+        db_path = os.path.join("data", "users.db")
+        conn = sqlite3.connect(db_path)
+        cursor = conn.cursor()
+        sql = "INSERT INTO users (username, password, email, phone) VALUES (?, ?, ?, ?)"
+        print(f"[register] 执行SQL(参数化): {sql}  |  参数: username='{username}', password='{password}', email='{email}', phone='{phone}'")
+        try:
+            cursor.execute(sql, (username, password, email, phone))
+            conn.commit()
+        except Exception as e:
+            conn.close()
+            # 【辅助防护层2】SQL 错误信息屏蔽：返回通用提示，不暴露数据库类型和表结构
+            return render_template("register.html", error="注册失败，请检查输入后重试")
+        conn.close()
+        return redirect(url_for("login", registered="success"))
+
+    return render_template("register.html")
+
+
+@app.route("/search")
+def search():
+    """用户搜索路由（已修复：使用参数化查询替代f-string拼接）"""
+    keyword = request.args.get("keyword", "").strip()
+
+    if not keyword:
+        return redirect(url_for("index"))
+
+    # 【辅助防护层1】危险字符/关键字过滤（仅为辅助防护，不能替代参数化查询）
+    try:
+        sanitize_input(keyword)
+    except ValueError as e:
+        username = session.get("username")
+        user_info = None
+        if username and username in USERS:
+            user_info = USERS[username]
+        return render_template("index.html", user=user_info, search_results=[], keyword=keyword)
+
+    # 【根本修复】使用 ? 占位符参数化查询，彻底隔离 SQL 语句结构与用户输入数据
+    db_path = os.path.join("data", "users.db")
+    conn = sqlite3.connect(db_path)
+    cursor = conn.cursor()
+    sql = "SELECT id, username, email, phone FROM users WHERE username LIKE ? OR email LIKE ?"
+    like_param = f"%{keyword}%"
+    print(f"[search] 执行SQL(参数化): {sql}  |  参数: like='{like_param}'")
+    try:
+        cursor.execute(sql, (like_param, like_param))
+        rows = cursor.fetchall()
+    except Exception as e:
+        conn.close()
+        # 【辅助防护层2】SQL 错误信息屏蔽：返回通用提示，不暴露数据库类型和表结构
+        rows = []
+    conn.close()
+
+    # 将查询结果以列表形式传入模板
+    username = session.get("username")
+    user_info = None
+    if username and username in USERS:
+        user_info = USERS[username]
+
+    return render_template("index.html", user=user_info, search_results=rows, keyword=keyword)
+
+
 if __name__ == "__main__":
+    init_db()
     app.run(debug=False, host="0.0.0.0", port=5000)
