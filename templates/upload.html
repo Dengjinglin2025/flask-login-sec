@@ -1,0 +1,32 @@
+{% extends "base.html" %}
+{% block content %}
+<div class="card login-card">
+    <h2 class="card-title">上传头像</h2>
+
+    {% if error %}
+        <div class="error-message">{{ error }}</div>
+    {% endif %}
+
+    {% if success %}
+        <div class="error-message" style="background-color: #f0fff0; color: #2e7d32; border-color: #c8e6c9;">上传成功！</div>
+        <div style="text-align: center; margin: 20px 0;">
+            <img src="{{ file_url }}" alt="头像预览" style="max-width: 200px; max-height: 200px; border-radius: 8px; border: 2px solid #eee;">
+        </div>
+        <div style="text-align: center; margin-bottom: 16px;">
+            <p style="font-size: 14px; color: #555; word-break: break-all;">
+                文件链接：<a href="{{ file_url }}" target="_blank">{{ file_url }}</a>
+            </p>
+        </div>
+        <a href="/upload" class="btn btn-primary" style="width: 100%; text-align: center; display: block;">继续上传</a>
+    {% else %}
+        <form method="POST" action="/upload" class="login-form" enctype="multipart/form-data">
+            <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+            <div class="form-group">
+                <label for="file">选择头像图片</label>
+                <input type="file" id="file" name="file" style="width: 100%; padding: 8px 0; font-size: 14px;">
+            </div>
+            <button type="submit" class="btn btn-primary" style="width: 100%;">上传</button>
+        </form>
+    {% endif %}
+</div>
+{% endblock %}

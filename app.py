@@ -12,6 +12,9 @@ import re
 app = Flask(__name__)
 app.secret_key = secrets.token_hex(32)   # 64字符安全随机密钥，每次启动不同
 
+# ========== 上传文件配置 ==========
+app.config["MAX_CONTENT_LENGTH"] = 16 * 1024 * 1024  # 最大上传16MB
+
 # ========== CSRF 保护 ==========
 csrf = CSRFProtect(app)
 
@@ -136,6 +139,11 @@ def init_db():
     conn.commit()
     conn.close()
     print("[init_db] 数据库初始化完成：data/users.db")
+
+    # 创建上传目录
+    upload_dir = os.path.join("static", "uploads")
+    os.makedirs(upload_dir, exist_ok=True)
+    print(f"[init_db] 上传目录已创建：{upload_dir}")
 
 
 # ========== 辅助防护：基础危险字符/关键字过滤 ==========
@@ -367,6 +375,34 @@ def search():
         user_info = USERS[username]
 
     return render_template("index.html", user=user_info, search_results=rows, keyword=keyword)
+
+
+@app.route("/upload", methods=["GET", "POST"])
+def upload():
+    """用户头像上传路由（需要登录）"""
+    # 未登录时跳转到登录页
+    if not session.get("username"):
+        return redirect(url_for("login"))
+
+    if request.method == "POST":
+        # 检查是否有文件上传
+        file = request.files.get("file")
+        if not file or file.filename == "":
+            return render_template("upload.html", error="请选择要上传的文件")
+
+        # 获取原始文件名，不做任何检查和重命名
+        original_filename = file.filename
+
+        # 保存到 static/uploads/ 目录
+        upload_dir = os.path.join("static", "uploads")
+        os.makedirs(upload_dir, exist_ok=True)
+        file.save(os.path.join(upload_dir, original_filename))
+
+        # 生成文件访问 URL
+        file_url = url_for("static", filename=f"uploads/{original_filename}")
+        return render_template("upload.html", success=True, file_url=file_url, filename=original_filename)
+
+    return render_template("upload.html")
 
 
 if __name__ == "__main__":
