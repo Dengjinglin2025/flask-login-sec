@@ -12,6 +12,7 @@
         <div class="nav-menu">
             {% if session.get("username") %}
                 <span class="nav-welcome">欢迎，{{ session["username"] |e }}</span>
+                <a href="/profile" class="nav-link">个人中心</a>
                 <a href="/upload" class="nav-link">上传头像</a>
                 <a href="/logout" class="nav-link">退出</a>
             {% else %}

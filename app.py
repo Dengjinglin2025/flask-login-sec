@@ -103,6 +103,7 @@ def verify_password(password, stored):
 # 密码以 随机盐$SHA256 格式存储，抵御彩虹表攻击
 USERS = {
     "admin": {
+        "id": 1,
         "username": "admin",
         "password": hash_password("admin123"),
         "role": "admin",
@@ -111,6 +112,7 @@ USERS = {
         "balance": 99999
     },
     "alice": {
+        "id": 2,
         "username": "alice",
         "password": hash_password("alice2025"),
         "role": "user",
@@ -345,6 +347,17 @@ def register():
             # 【辅助防护层2】SQL 错误信息屏蔽：返回通用提示，不暴露数据库类型和表结构
             return render_template("register.html", error="注册失败，请检查输入后重试")
         conn.close()
+
+        # 修复VULN-003：注册成功后同步添加到USERS内存字典，使新账号可登录
+        new_id = max(u["id"] for u in USERS.values()) + 1
+        USERS[username] = {
+            "id": new_id,
+            "username": username,
+            "password": hash_password(password),
+            "email": email,
+            "phone": phone,
+            "balance": 0
+        }
         return redirect(url_for("login", registered="success"))
 
     return render_template("register.html")
@@ -454,6 +467,48 @@ def upload():
         return render_template("upload.html", success=True, file_url=file_url, filename=safe_filename)
 
     return render_template("upload.html")
+
+
+# ========== 个人中心 ==========
+def get_user_by_id(user_id):
+    """根据 user_id 从 USERS 中查找用户"""
+    for u in USERS.values():
+        if u["id"] == user_id:
+            return u
+    return None
+
+
+@app.route("/profile")
+def profile():
+    """个人中心路由（修复VULN-001：从session获取登录用户，禁止查看他人资料）"""
+    username = session.get("username")
+    if not username:
+        return redirect(url_for("login"))
+
+    user = USERS.get(username)
+    if not user:
+        return redirect(url_for("login"))
+
+    return render_template("profile.html", user=user)
+
+
+@app.route("/recharge", methods=["POST"])
+def recharge():
+    """充值路由（修复VULN-002：从session获取用户，amount必须大于0）"""
+    username = session.get("username")
+    if not username:
+        return redirect(url_for("login"))
+
+    user = USERS.get(username)
+    if not user:
+        return redirect(url_for("login"))
+
+    amount = request.form.get("amount", type=float, default=0)
+    if amount <= 0:
+        return "充值金额必须大于0", 400
+
+    user["balance"] = user["balance"] + amount
+    return redirect(url_for("profile"))
 
 
 if __name__ == "__main__":
