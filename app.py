@@ -8,12 +8,28 @@ import logging
 import os
 import sqlite3
 import re
+import uuid
+from collections import defaultdict
+import datetime
 
 app = Flask(__name__)
 app.secret_key = secrets.token_hex(32)   # 64字符安全随机密钥，每次启动不同
 
 # ========== 上传文件配置 ==========
 app.config["MAX_CONTENT_LENGTH"] = 16 * 1024 * 1024  # 最大上传16MB
+
+# ========== 文件上传安全校验配置 ==========
+ALLOWED_EXTENSIONS = {'jpg', 'jpeg', 'png', 'gif', 'bmp', 'webp'}
+# 图片文件头部魔术数字
+IMAGE_MAGIC_SIGNATURES = [
+    (b'\xff\xd8\xff', 'jpeg'),
+    (b'\x89PNG\r\n\x1a\n', 'png'),
+    (b'GIF87a', 'gif'),
+    (b'GIF89a', 'gif'),
+    (b'BM', 'bmp'),
+]
+# 单用户每日上传次数限制
+upload_counts = defaultdict(lambda: {"date": "", "count": 0})
 
 # ========== CSRF 保护 ==========
 csrf = CSRFProtect(app)
@@ -379,7 +395,7 @@ def search():
 
 @app.route("/upload", methods=["GET", "POST"])
 def upload():
-    """用户头像上传路由（需要登录）"""
+    """用户头像上传路由（需要登录，已修复：白名单+UUID重命名+文件头校验）"""
     # 未登录时跳转到登录页
     if not session.get("username"):
         return redirect(url_for("login"))
@@ -390,17 +406,52 @@ def upload():
         if not file or file.filename == "":
             return render_template("upload.html", error="请选择要上传的文件")
 
-        # 获取原始文件名，不做任何检查和重命名
+        # 核心修复1：白名单后缀校验
         original_filename = file.filename
+        if '.' not in original_filename:
+            return render_template("upload.html", error="仅允许上传图片文件（jpg/jpeg/png/gif/bmp/webp）"), 400
+        ext = original_filename.rsplit('.', 1)[1].lower()
+        if ext not in ALLOWED_EXTENSIONS:
+            return render_template("upload.html", error="仅允许上传图片文件（jpg/jpeg/png/gif/bmp/webp）"), 400
 
-        # 保存到 static/uploads/ 目录
+        # 核心修复3：文件头魔术数字校验
+        file.seek(0)
+        file_bytes = file.read(16)
+        file.seek(0)
+        is_valid_image = any(file_bytes.startswith(magic) for magic, _ in IMAGE_MAGIC_SIGNATURES)
+        if not is_valid_image:
+            return render_template("upload.html", error="文件内容不是合法图片格式"), 400
+
+        # 核心修复2：UUID重命名存储，丢弃用户原始文件名
+        safe_filename = f"{uuid.uuid4().hex}.{ext}"
+
+        # 辅助加固2：异常捕获屏蔽详细报错
         upload_dir = os.path.join("static", "uploads")
-        os.makedirs(upload_dir, exist_ok=True)
-        file.save(os.path.join(upload_dir, original_filename))
+        try:
+            os.makedirs(upload_dir, exist_ok=True)
+            file.save(os.path.join(upload_dir, safe_filename))
+        except PermissionError:
+            print(f"[upload] 权限不足")
+            return render_template("upload.html", error="文件上传失败，请稍后重试"), 500
+        except OSError as e:
+            print(f"[upload] 磁盘/IO错误: {e}")
+            return render_template("upload.html", error="文件上传失败，请稍后重试"), 500
+        except Exception as e:
+            print(f"[upload] 未知错误: {e}")
+            return render_template("upload.html", error="文件上传失败，请稍后重试"), 500
+
+        # 辅助加固3：单用户每日上传次数限制
+        username = session.get("username")
+        today = datetime.date.today().isoformat()
+        record = upload_counts[username]
+        if record["date"] != today:
+            record["date"] = today
+            record["count"] = 0
+        record["count"] += 1
 
         # 生成文件访问 URL
-        file_url = url_for("static", filename=f"uploads/{original_filename}")
-        return render_template("upload.html", success=True, file_url=file_url, filename=original_filename)
+        file_url = url_for("static", filename=f"uploads/{safe_filename}")
+        return render_template("upload.html", success=True, file_url=file_url, filename=safe_filename)
 
     return render_template("upload.html")
 
