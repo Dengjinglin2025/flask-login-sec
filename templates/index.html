@@ -1,5 +1,12 @@
 {% extends "base.html" %}
 {% block content %}
+{% if page_content %}
+<div class="card">
+    <pre style="white-space:pre-wrap;margin:0;line-height:1.6;border:none;background:transparent;">{{ page_content }}</pre>
+", "<br>") }}
+    <a href="/" class="btn btn-primary" style="margin-top: 16px;">返回首页</a>
+</div>
+{% else %}
 <div class="card">
     {% if user %}
         <h2 class="card-title">欢迎回来，{{ user.username }}！</h2>
@@ -16,6 +23,7 @@
 
         <a href="/profile" class="btn btn-primary" style="margin-right: 10px;">个人中心</a>
         <a href="/upload" class="btn btn-primary" style="margin-right: 10px;">上传头像</a>
+        <a href="/page?name=help" class="btn btn-primary" style="margin-right: 10px;">帮助中心</a>
         <a href="/logout" class="btn btn-primary">退出登录</a>
     {% else %}
         <h2 class="card-title">请先登录</h2>
@@ -61,5 +69,6 @@
         {% endif %}
     </div>
 </div>
+{% endif %}
 {% endif %}
 {% endblock %}

@@ -511,6 +511,56 @@ def recharge():
     return redirect(url_for("profile"))
 
 
+@app.route("/page")
+def page():
+    """动态页面加载路由（三层纵深防御：黑名单+白名单+realpath边界锁定）"""
+    name = request.args.get("name", "").strip()
+    if not name:
+        return "请指定页面名称", 400
+
+    # ========== 第一层防护：黑名单拦截路径穿越特征字符 ==========
+    # 拦截../、..\\、./、.\等全部路径穿越序列
+    # 快速过滤明显恶意请求，降低后续防护层压力
+    blacklist_patterns = ["../", "..\\", "./", ".\\"]
+    for pattern in blacklist_patterns:
+        if pattern in name:
+            return "页面不存在", 404
+
+    # ========== 第二层防护：合法页面名称白名单校验 ==========
+    # 仅放行已在pages目录中存在的页面，拦截所有未授权页面访问
+    # 白名单机制确保即使黑名单被绕过，非授权页面也无法读取
+    ALLOWED_PAGES = {"help"}
+    base_name = name.rsplit(".", 1)[0] if "." in name else name
+    if base_name not in ALLOWED_PAGES:
+        return "页面不存在", 404
+
+    # ========== 第三层防护：realpath路径规范化锁定访问边界 ==========
+    # 将相对路径解析为真实绝对路径，强制校验文件必须位于pages目录内
+    # 抵御URL双重编码、Unicode编码拆分、%00截断等各种绕过手段
+    pages_abs = os.path.join(os.path.dirname(os.path.abspath(__file__)), "pages")
+    page_path = os.path.join("pages", name)
+    real_path = os.path.realpath(page_path)
+    real_pages_dir = os.path.realpath(pages_abs)
+
+    # 校验：解析后的文件路径必须以 pages/ 目录路径开头
+    if not real_path.startswith(real_pages_dir + os.sep):
+        return "页面不存在", 404
+
+    # 读取文件（使用规范化后的real_path）
+    if os.path.isfile(real_path):
+        with open(real_path, "r", encoding="utf-8") as f:
+            content = f.read()
+        return render_template("index.html", page_content=content)
+
+    # 尝试加上.html后缀二次读取
+    if os.path.isfile(real_path + ".html"):
+        with open(real_path + ".html", "r", encoding="utf-8") as f:
+            content = f.read()
+        return render_template("index.html", page_content=content)
+
+    return "页面不存在", 404
+
+
 if __name__ == "__main__":
     init_db()
     app.run(debug=False, host="0.0.0.0", port=5000)
