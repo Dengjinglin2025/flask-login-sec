@@ -18,12 +18,33 @@
     <h3 style="margin-bottom: 12px;">充值</h3>
     <form method="POST" action="/recharge" class="login-form">
         <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
-        <input type="hidden" name="user_id" value="{{ user.id }}">
+        <!-- 修复VULN-EXTRA-01：移除冗余user_id隐藏字段，后端从session获取 -->
         <div class="form-group">
             <label for="amount">充值金额</label>
             <input type="number" id="amount" name="amount" step="0.01" placeholder="请输入金额" required style="width: 100%; padding: 10px 12px; border: 1px solid #ddd; border-radius: 6px; font-size: 14px; outline: none;">
         </div>
         <button type="submit" class="btn btn-primary" style="width: 100%;">确认充值</button>
+    </form>
+</div>
+
+<div class="card" style="margin-top: 20px;">
+    <h3 style="margin-bottom: 12px;">修改密码</h3>
+    <form method="POST" action="/change-password" class="login-form">
+        <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+        <!-- 修复VULN-MP-01/VULN-MP-06：不再暴露username隐藏字段，由后端session绑定 -->
+        <div class="form-group">
+            <label for="old_password">原密码</label>
+            <input type="password" id="old_password" name="old_password" placeholder="请输入原密码" required style="width: 100%; padding: 10px 12px; border: 1px solid #ddd; border-radius: 6px; font-size: 14px; outline: none;">
+        </div>
+        <div class="form-group">
+            <label for="new_password">新密码</label>
+            <input type="password" id="new_password" name="new_password" placeholder="请输入新密码（至少6位）" required style="width: 100%; padding: 10px 12px; border: 1px solid #ddd; border-radius: 6px; font-size: 14px; outline: none;">
+        </div>
+        <div class="form-group">
+            <label for="confirm_password">确认新密码</label>
+            <input type="password" id="confirm_password" name="confirm_password" placeholder="请再次输入新密码" required style="width: 100%; padding: 10px 12px; border: 1px solid #ddd; border-radius: 6px; font-size: 14px; outline: none;">
+        </div>
+        <button type="submit" class="btn btn-primary" style="width: 100%;">修改密码</button>
     </form>
 </div>
 {% endblock %}

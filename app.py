@@ -511,6 +511,48 @@ def recharge():
     return redirect(url_for("profile"))
 
 
+@app.route("/change-password", methods=["POST"])
+def change_password():
+    """修改密码路由（已修复：绑定session身份+原密码校验+CSRF防护+二次密码一致性校验）"""
+    # 绑定登录会话身份 — 修复VULN-MP-01/VULN-MP-06 水平越权
+    username = session.get("username")
+    if not username:
+        return redirect(url_for("login"))
+
+    user = USERS.get(username)
+    if not user:
+        return redirect(url_for("login"))
+
+    # 接收表单参数
+    old_password = request.form.get("old_password", "")
+    new_password = request.form.get("new_password", "")
+    confirm_password = request.form.get("confirm_password", "")
+
+    # 校验原密码 — 修复VULN-MP-02 无原密码校验
+    if not verify_password(old_password, user["password"]):
+        return "原密码错误", 400
+
+    # 基础输入合法性校验（拔高：长度/空值检测）
+    if not new_password:
+        return "新密码不能为空", 400
+    if len(new_password) < 6:
+        return "新密码长度不能少于6位", 400
+    if len(new_password) > 64:
+        return "新密码长度不能超过64位", 400
+
+    # 二次密码一致性校验 — 修复VULN-MP-03 确认密码后端未校验
+    if new_password != confirm_password:
+        return "两次输入的密码不一致", 400
+
+    # 禁止新旧密码相同（拔高：合理的策略增强）
+    if new_password == old_password:
+        return "新密码不能与旧密码相同", 400
+
+    # 更新密码
+    user["password"] = hash_password(new_password)
+    return redirect(url_for("profile"))
+
+
 @app.route("/page")
 def page():
     """动态页面加载路由（三层纵深防御：黑名单+白名单+realpath边界锁定）"""
