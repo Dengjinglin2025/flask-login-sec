@@ -3,7 +3,11 @@
 <div class="card login-card">
     <h2 class="card-title">用户登录</h2>
     {% if error %}
+        {% if "登录受限" in error %}
+        <div class="error-message" style="background-color: #fff3e0; color: #e65100; border-color: #ffe0b2;">{{ error }}</div>
+        {% else %}
         <div class="error-message">{{ error }}</div>
+        {% endif %}
     {% endif %}
     <form method="POST" action="/login" class="login-form">
         <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">

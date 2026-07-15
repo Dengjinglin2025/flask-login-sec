@@ -1,5 +1,5 @@
 from flask import Flask, render_template, request, redirect, url_for, session
-from datetime import timedelta, datetime
+from datetime import timedelta
 from flask_wtf.csrf import CSRFProtect
 import time
 import hashlib
@@ -9,11 +9,16 @@ import os
 import sqlite3
 import re
 import uuid
-from collections import defaultdict
-import datetime
+import datetime as dt
+import models
+import urllib.request
+import urllib.error
+import urllib.parse
+import socket
+import ipaddress
 
 app = Flask(__name__)
-app.secret_key = secrets.token_hex(32)   # 64字符安全随机密钥，每次启动不同
+app.secret_key = "flask-login-sec-2026-fixed-secret-key-do-not-share"  # 修复VULN-SECRET-01：固定密钥，保证会话稳定
 
 # ========== 上传文件配置 ==========
 app.config["MAX_CONTENT_LENGTH"] = 16 * 1024 * 1024  # 最大上传16MB
@@ -29,7 +34,6 @@ IMAGE_MAGIC_SIGNATURES = [
     (b'BM', 'bmp'),
 ]
 # 单用户每日上传次数限制
-upload_counts = defaultdict(lambda: {"date": "", "count": 0})
 
 # ========== CSRF 保护 ==========
 csrf = CSRFProtect(app)
@@ -62,27 +66,10 @@ def write_audit_log(client_ip, username, result, detail=""):
     audit_logger.info("%s | %s | %s | %s", client_ip, username, result, detail)
 
 
-# ========== 获取真实客户端IP（兼容反向代理） ==========
+# ========== 获取真实客户端IP（直连部署，不信任代理头） ==========
+# 修复VULN-IPSP-01：当前直连部署无反向代理，仅使用remote_addr防止IP伪造
 def get_client_ip():
-    """
-    优先从 X-Forwarded-For 取真实客户端IP（兼容Nginx等反向代理），
-    其次尝试 X-Real-IP，
-    最后回退到 request.remote_addr。
-    X-Forwarded-For 格式: "client_ip, proxy1_ip, proxy2_ip"
-    取最左侧第一个IP即为真实客户端。
-    """
-    # 优先检查 X-Forwarded-For
-    xff = request.headers.get("X-Forwarded-For")
-    if xff:
-        # 取逗号分隔的第一个IP
-        client_ip = xff.split(",")[0].strip()
-        if client_ip:
-            return client_ip
-    # 其次检查 X-Real-IP
-    xri = request.headers.get("X-Real-IP")
-    if xri:
-        return xri.strip()
-    # 最后回退到直连IP
+    """仅使用TCP连接层IP，拒绝X-Forwarded-For/IP伪造"""
     return request.remote_addr or "0.0.0.0"
 
 
@@ -101,32 +88,12 @@ def verify_password(password, stored):
     return hashlib.sha256((salt + password).encode()).hexdigest() == stored_hash
 
 # 密码以 随机盐$SHA256 格式存储，抵御彩虹表攻击
-USERS = {
-    "admin": {
-        "id": 1,
-        "username": "admin",
-        "password": hash_password("admin123"),
-        "role": "admin",
-        "email": "admin@example.com",
-        "phone": "13800138000",
-        "balance": 99999
-    },
-    "alice": {
-        "id": 2,
-        "username": "alice",
-        "password": hash_password("alice2025"),
-        "role": "user",
-        "email": "alice@example.com",
-        "phone": "13900139001",
-        "balance": 100
-    }
-}
+# 修复VULN-MEM-01：USERS从DB加载，启动后不再硬编码
+USERS = {}
 
 # ========== 风控配置 ==========
-# IP级别风控
+# IP级别风控（已持久化到DB）
 ip_blacklist = {}
-# 账号级别风控（防止代理IP池绕过IP锁爆破同一账号）
-account_blacklist = {}
 
 MAX_ERROR_COUNT = 5    # 最多输错5次
 LOCK_TIME = 15 * 60    # 锁定15分钟，单位秒
@@ -150,10 +117,11 @@ def init_db():
         )
     """)
     # 插入默认用户，使用 INSERT OR IGNORE 防止重复插入
+    # 修复VULN-REG-01：密码统一存储哈希值，不存明文
     cursor.execute("INSERT OR IGNORE INTO users (username, password, email, phone) VALUES (?, ?, ?, ?)",
-                   ("admin", "admin123", "admin@example.com", "13800138000"))
+                   ("admin", hash_password("admin123"), "admin@example.com", "13800138000"))
     cursor.execute("INSERT OR IGNORE INTO users (username, password, email, phone) VALUES (?, ?, ?, ?)",
-                   ("alice", "alice2025", "alice@example.com", "13900139001"))
+                   ("alice", hash_password("alice2025"), "alice@example.com", "13900139001"))
     conn.commit()
     conn.close()
     print("[init_db] 数据库初始化完成：data/users.db")
@@ -162,6 +130,19 @@ def init_db():
     upload_dir = os.path.join("static", "uploads")
     os.makedirs(upload_dir, exist_ok=True)
     print(f"[init_db] 上传目录已创建：{upload_dir}")
+
+    # 全量数据库迁移（VULN-MEM-01持久化）
+    models.migrate_all()
+
+    # 从DB加载用户数据到USERS字典
+    global USERS
+    USERS = models.load_all_users()
+    print(f"[init_db] 从DB加载了 {len(USERS)} 个用户")
+
+    # 从DB加载IP黑名单
+    global ip_blacklist
+    ip_blacklist = models.load_ip_blacklist()
+    print(f"[init_db] 从DB加载了 {len(ip_blacklist)} 条IP风控记录")
 
 
 # ========== 辅助防护：基础危险字符/关键字过滤 ==========
@@ -203,14 +184,6 @@ def is_request_too_fast(client_ip):
     return now - last_time < MIN_REQUEST_GAP
 
 
-# ========== 账号级别风控函数 ==========
-def is_account_locked(username):
-    now = time.time()
-    acct_data = account_blacklist.get(username, {})
-    lock_end = acct_data.get("lock_end_time", 0)
-    return now < lock_end
-
-
 @app.route("/")
 def index():
     username = session.get("username")
@@ -222,7 +195,7 @@ def index():
 
 @app.route("/login", methods=["GET", "POST"])
 def login():
-    # 获取真实客户端IP（兼容反向代理场景）
+    # 获取真实客户端IP（修复VULN-IPSP-01：直连仅用remote_addr）
     client_ip = get_client_ip()
     now_time = time.time()
 
@@ -250,59 +223,48 @@ def login():
         username = request.form.get("username", "").strip()
         password = request.form.get("password", "")
 
-        # ---- 第三层拦截：账号级别锁定 ----
-        # 在验证密码之前检查账号是否已被锁定
-        if is_account_locked(username):
-            write_audit_log(client_ip, username, "LOCKED_ACCT", "账号被锁定拒绝访问")
-            return "该账号已被锁定，请15分钟后再试", 403
-
-        # 初始化该账号的风控记录
-        if username not in account_blacklist:
-            account_blacklist[username] = {
-                "error_num": 0,
-                "lock_end_time": 0
-            }
+        # ---- 第三层拦截：账号级别锁定（统一由DB管控） ----
+        # 修复VULN-LOCK-01：废弃内存级账号锁定，统一使用DB lock_end_time管控
+        db_locked, db_lock_msg = models.is_account_locked(username)
+        if db_locked:
+            write_audit_log(client_ip, username, "LOCKED_ACCT", "DB账号锁定拒绝访问")
+            return render_template("login.html", error=db_lock_msg), 403
 
         # 使用带盐SHA256校验密码
         if username in USERS and verify_password(password, USERS[username]["password"]):
-            # 登录成功：清空IP记录 + 账号记录
+            # 登录成功：清空IP记录
             if client_ip in ip_blacklist:
                 del ip_blacklist[client_ip]
-            if username in account_blacklist:
-                del account_blacklist[username]
-            # 标记会话为永久的（受 PERMANENT_SESSION_LIFETIME 约束，闲置30分钟自动过期）
+                models.delete_ip_entry(client_ip)
+            # DB持久化：重置账号错误计数与锁定状态
+            models.reset_fail_count(username)
+            # 标记会话为永久的
             session.permanent = True
             session["username"] = username
             user_info = USERS[username]
-            # 记录成功登录日志
             write_audit_log(client_ip, username, "SUCCESS", "密码校验通过")
             return render_template("index.html", user=user_info)
         # 账号密码错误
         else:
-            # 双重计数：IP记录 + 账号记录 同时递增
+            # IP计数递增
             ip_blacklist[client_ip]["error_num"] += 1
-            account_blacklist[username]["error_num"] += 1
+
+            # DB原子递增（修复VULN-RACE-01：原子SQL操作防并发竞态）
+            db_fail_count, db_lock_time = models.increment_fail_count(username)
 
             ip_locked = False
-            acct_locked = False
 
-            # IP级：错误达到5次，锁定该IP
+            # IP级：错误达到5次，锁定该IP（持久化到DB）
             if ip_blacklist[client_ip]["error_num"] >= MAX_ERROR_COUNT:
                 ip_blacklist[client_ip]["lock_end_time"] = now_time + LOCK_TIME
                 ip_locked = True
 
-            # 账号级：错误达到5次，锁定该账号（无论来源IP）
-            if account_blacklist[username]["error_num"] >= MAX_ERROR_COUNT:
-                account_blacklist[username]["lock_end_time"] = now_time + LOCK_TIME
-                acct_locked = True
+            # 持久化IP记录到DB
+            models.save_ip_entry(client_ip, ip_blacklist[client_ip])
 
-            # 记录失败日志（附带错误次数和锁定状态）
+            # 记录失败日志
             ip_err = ip_blacklist[client_ip]["error_num"]
-            acct_err = account_blacklist[username]["error_num"]
-            detail = (
-                f"密码错误 (IP已错{ip_err}次{'·已锁定' if ip_locked else ''}"
-                f", 账号已错{acct_err}次{'·已锁定' if acct_locked else ''})"
-            )
+            detail = f"密码错误 (IP已错{ip_err}次{'·已锁定' if ip_locked else ''})"
             write_audit_log(client_ip, username, "FAIL", detail)
 
             return render_template("login.html", error="用户名或密码错误，请重试")
@@ -333,27 +295,16 @@ def register():
         except ValueError as e:
             return render_template("register.html", error=f"输入包含非法字符：{e}")
 
-        # 【根本修复】使用 ? 占位符参数化查询，彻底隔离 SQL 语句结构与用户输入数据
-        db_path = os.path.join("data", "users.db")
-        conn = sqlite3.connect(db_path)
-        cursor = conn.cursor()
-        sql = "INSERT INTO users (username, password, email, phone) VALUES (?, ?, ?, ?)"
-        print(f"[register] 执行SQL(参数化): {sql}  |  参数: username='{username}', password='{password}', email='{email}', phone='{phone}'")
+        # 修复VULN-REG-01：注册数据统一使用哈希密码存储，通过models写入DB+内存
+        hashed_pw = hash_password(password)
         try:
-            cursor.execute(sql, (username, password, email, phone))
-            conn.commit()
+            new_id = models.create_user(username, hashed_pw, email, phone)
         except Exception as e:
-            conn.close()
-            # 【辅助防护层2】SQL 错误信息屏蔽：返回通用提示，不暴露数据库类型和表结构
             return render_template("register.html", error="注册失败，请检查输入后重试")
-        conn.close()
-
-        # 修复VULN-003：注册成功后同步添加到USERS内存字典，使新账号可登录
-        new_id = max(u["id"] for u in USERS.values()) + 1
         USERS[username] = {
             "id": new_id,
             "username": username,
-            "password": hash_password(password),
+            "password": hashed_pw,
             "email": email,
             "phone": phone,
             "balance": 0
@@ -453,14 +404,17 @@ def upload():
             print(f"[upload] 未知错误: {e}")
             return render_template("upload.html", error="文件上传失败，请稍后重试"), 500
 
-        # 辅助加固3：单用户每日上传次数限制
+        # 辅助加固3：单用户每日上传次数限制（修复VULN-MEM-01：持久化到DB）
         username = session.get("username")
-        today = datetime.date.today().isoformat()
-        record = upload_counts[username]
-        if record["date"] != today:
-            record["date"] = today
-            record["count"] = 0
-        record["count"] += 1
+        today_str = dt.date.today().isoformat()
+        upload_info = models.get_upload_info(username)
+        upload_date = upload_info["date"]
+        upload_count = upload_info["count"]
+        if upload_date != today_str:
+            upload_count = 0
+            upload_date = today_str
+        upload_count += 1
+        models.update_upload_count(username, upload_count, upload_date)
 
         # 生成文件访问 URL
         file_url = url_for("static", filename=f"uploads/{safe_filename}")
@@ -508,6 +462,7 @@ def recharge():
         return "充值金额必须大于0", 400
 
     user["balance"] = user["balance"] + amount
+    models.save_user_balance(username, user["balance"])
     return redirect(url_for("profile"))
 
 
@@ -548,8 +503,14 @@ def change_password():
     if new_password == old_password:
         return "新密码不能与旧密码相同", 400
 
-    # 更新密码
-    user["password"] = hash_password(new_password)
+    # 更新密码（内存+DB持久化）
+    new_hashed = hash_password(new_password)
+    user["password"] = new_hashed
+    conn = sqlite3.connect(models.get_db_path())
+    cursor = conn.cursor()
+    cursor.execute("UPDATE users SET password = ? WHERE username = ?", (new_hashed, username))
+    conn.commit()
+    conn.close()
     return redirect(url_for("profile"))
 
 
@@ -603,6 +564,96 @@ def page():
     return "页面不存在", 404
 
 
+# ========== SSRF 三层纵深防御辅助函数 ==========
+
+# 第一层防御：协议白名单
+def _ssrf_validate_protocol(url):
+    """仅放行 http:// 和 https://，拦截 file/gopher/dict/ftp 等伪协议"""
+    if not (url.startswith("http://") or url.startswith("https://")):
+        raise ValueError("禁止使用高危伪协议，仅允许HTTP/HTTPS协议")
+
+
+# 第二层防御：DNS解析 + 内网IP黑名单拦截
+def _ssrf_resolve_and_check_ip(url):
+    """解析域名获取真实IP，拦截私有网段和回环地址"""
+    parsed = urllib.parse.urlparse(url)
+    hostname = parsed.hostname
+    if not hostname:
+        raise ValueError("URL格式不正确")
+
+    try:
+        ip_str = socket.gethostbyname(hostname)
+    except socket.gaierror:
+        raise ValueError(f"DNS解析失败，无法访问目标地址")
+
+    ip = ipaddress.ip_address(ip_str)
+
+    # 课堂私网定义：127.0.0.0/8、10.0.0.0/8、192.168.0.0/16、172.16.0.0/12
+    if ip.is_loopback or ip.is_private:
+        raise ValueError("禁止访问内网地址，仅允许访问公网资源")
+
+    return ip_str
+
+
+# 自定义处理器：禁止自动跟随重定向（防止301/302绕过防护）
+class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+@app.route("/fetch-url", methods=["POST"])
+def fetch_url():
+    """URL抓取路由（三层SSRF纵深防御：协议白名单+DNS解析内网拦截+禁止重定向）"""
+    if not session.get("username"):
+        return redirect(url_for("login"))
+
+    url = request.form.get("url", "").strip()
+    if not url:
+        return render_template("index.html", fetch_error="请输入URL地址")
+
+    try:
+        # ===== 第一层防御：协议白名单 =====
+        _ssrf_validate_protocol(url)
+
+        # ===== 第二层防御：DNS解析 + 内网IP拦截 =====
+        _ssrf_resolve_and_check_ip(url)
+
+        # ===== 发起请求（第三层防御：禁止跟随重定向） =====
+        opener = urllib.request.build_opener(_NoRedirectHandler)
+        req = urllib.request.Request(url)
+
+        with opener.open(req, timeout=10) as response:
+            status_code = response.status
+            raw_content = response.read()
+            try:
+                content_text = raw_content.decode("utf-8")
+            except UnicodeDecodeError:
+                content_text = f"[二进制内容，共 {len(raw_content)} 字节]"
+
+            display_content = content_text[:5000]
+            if len(content_text) > 5000:
+                display_content += "\n\n... (内容已截断，仅显示前5000字符)"
+
+            username = session.get("username")
+            user_info = None
+            if username and username in USERS:
+                user_info = USERS[username]
+
+            return render_template("index.html", user=user_info,
+                                   fetch_status=status_code,
+                                   fetch_content=display_content,
+                                   fetch_url=url)
+
+    except ValueError as e:
+        return render_template("index.html", fetch_error=str(e))
+    except urllib.error.HTTPError as e:
+        return render_template("index.html", fetch_error=f"HTTP错误: {e.code} {e.reason}")
+    except urllib.error.URLError as e:
+        return render_template("index.html", fetch_error=f"URL访问失败: {e.reason}")
+    except Exception as e:
+        return render_template("index.html", fetch_error=f"抓取出错: {str(e)}")
+
+
 if __name__ == "__main__":
     init_db()
-    app.run(debug=False, host="0.0.0.0", port=5000)
+    app.run(debug=False, host="0.0.0.0", port=5000, threaded=False)

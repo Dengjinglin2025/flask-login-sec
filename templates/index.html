@@ -69,5 +69,35 @@
     </div>
 </div>
 {% endif %}
+
+{% if user %}
+<div class="card">
+    <h3 style="margin-bottom: 12px;">URL 抓取</h3>
+    <form method="POST" action="/fetch-url" class="login-form" style="margin-bottom: 16px;">
+        <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+        <div class="form-group" style="display: flex; gap: 10px;">
+            <input type="text" id="url" name="url" placeholder="输入 URL 地址（支持 http://、https://、file://）" required style="flex: 1; padding: 10px 12px; border: 1px solid #ddd; border-radius: 6px; font-size: 14px; outline: none;">
+            <button type="submit" class="btn btn-primary" style="white-space: nowrap;">抓取</button>
+        </div>
+    </form>
+
+    {% if fetch_error %}
+    <div class="error-message" style="background-color: #fff0f0; color: #d32f2f; border: 1px solid #ffcdd2; border-radius: 6px; padding: 10px 14px; margin-bottom: 18px; font-size: 14px; text-align: center;">
+        {{ fetch_error }}
+    </div>
+    {% endif %}
+
+    {% if fetch_content is not none %}
+    <div style="margin-top: 12px;">
+        <p style="font-size: 14px; color: #555; margin-bottom: 8px;">
+            <strong>目标 URL：</strong>{{ fetch_url }}<br>
+            <strong>HTTP 状态码：</strong>{{ fetch_status }}
+        </p>
+        <pre style="background-color: #f5f7fa; border: 1px solid #ddd; border-radius: 6px; padding: 12px; font-size: 12px; line-height: 1.5; max-height: 400px; overflow: auto; white-space: pre-wrap; word-break: break-all;">{{ fetch_content }}</pre>
+    </div>
+    {% endif %}
+</div>
+{% endif %}
+
 {% endif %}
 {% endblock %}
