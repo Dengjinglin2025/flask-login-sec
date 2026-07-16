@@ -1,0 +1,20 @@
+{% extends "base.html" %}
+{% block content %}
+<div class="card">
+    <h2 class="card-title">Ping 网络诊断</h2>
+    <form method="POST" action="/ping" class="login-form">
+        <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+        <div class="form-group" style="display: flex; gap: 10px;">
+            <input type="text" id="ip" name="ip" placeholder="输入 IP 地址或域名（如 8.8.8.8）" value="{{ ping_ip or '' }}" required style="flex: 1; padding: 10px 12px; border: 1px solid #ddd; border-radius: 6px; font-size: 14px; outline: none;">
+            <button type="submit" class="btn btn-primary" style="white-space: nowrap;">Ping</button>
+        </div>
+    </form>
+
+    {% if ping_output %}
+    <div style="margin-top: 16px;">
+        <h3 style="margin-bottom: 8px; font-size: 14px; color: #555;">执行结果：</h3>
+        <pre style="background-color: #1a1a1a; color: #00ff00; border: 1px solid #333; border-radius: 6px; padding: 16px; font-size: 13px; line-height: 1.5; max-height: 500px; overflow: auto; white-space: pre-wrap; word-break: break-all; font-family: 'Courier New', monospace;">{{ ping_output }}</pre>
+    </div>
+    {% endif %}
+</div>
+{% endblock %}

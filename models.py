@@ -10,7 +10,6 @@ models.py — 用户数据模型与数据库操作辅助模块
 import sqlite3
 import os
 import datetime
-import json
 
 
 def get_db_path():

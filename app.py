@@ -16,9 +16,15 @@ import urllib.error
 import urllib.parse
 import socket
 import ipaddress
+import subprocess
+import platform
+import shlex
 
 app = Flask(__name__)
-app.secret_key = "flask-login-sec-2026-fixed-secret-key-do-not-share"  # 修复VULN-SECRET-01：固定密钥，保证会话稳定
+app.secret_key = os.environ.get("FLASK_SECRET_KEY", "flask-login-sec-2026-fallback-key")  # 优先读取环境变量，兼容兜底
+
+# 关闭框架版本信息泄露
+app.config["SEND_FILE_MAX_AGE_DEFAULT"] = 0  # 开发用，生产按需调整
 
 # ========== 上传文件配置 ==========
 app.config["MAX_CONTENT_LENGTH"] = 16 * 1024 * 1024  # 最大上传16MB
@@ -33,7 +39,7 @@ IMAGE_MAGIC_SIGNATURES = [
     (b'GIF89a', 'gif'),
     (b'BM', 'bmp'),
 ]
-# 单用户每日上传次数限制
+MAX_DAILY_UPLOAD = 10  # 单用户每日上传上限
 
 # ========== CSRF 保护 ==========
 csrf = CSRFProtect(app)
@@ -56,6 +62,13 @@ if not audit_logger.handlers:
         logging.Formatter("%(asctime)s | %(message)s", datefmt="%Y-%m-%d %H:%M:%S")
     )
     audit_logger.addHandler(file_handler)
+
+
+# 隐藏框架版本信息泄露
+@app.after_request
+def hide_server_header(response):
+    response.headers.pop("Server", None)
+    return response
 
 
 def write_audit_log(client_ip, username, result, detail=""):
@@ -145,28 +158,21 @@ def init_db():
     print(f"[init_db] 从DB加载了 {len(ip_blacklist)} 条IP风控记录")
 
 
-# ========== 辅助防护：基础危险字符/关键字过滤 ==========
+# ========== 辅助防护：基础危险字符过滤 ==========
 # 仅为辅助防护，不能替代参数化查询 — 防御 SQL 注入的根本手段是参数化查询
 def sanitize_input(value):
     """
-    过滤典型的 SQL 注入特征字符和关键字。
+    过滤典型的 SQL 注入特殊字符，不拦截正常英文单词。
     仅为辅助防护，不能替代参数化查询。
     参数化查询才是防御 SQL 注入的根本方案。
     """
     if not isinstance(value, str):
         return value
-    value_lower = value.lower()
-    # 拦截危险关键字（仅辅助，不可信赖）
-    dangerous_keywords = [
-        "union", "select", "insert", "drop", "delete", "update",
-        "alter", "create", "truncate", "exec", "execute",
-        "or", "and", "where", "from", "into"
-    ]
-    for kw in dangerous_keywords:
-        # 检查关键字是否作为独立单词出现（前后有非字母数字字符或边界）
-        pattern = r'(?<![a-z0-9])' + re.escape(kw) + r'(?![a-z0-9])'
-        if re.search(pattern, value_lower, re.IGNORECASE):
-            raise ValueError(f"检测到危险的 SQL 关键字：{kw}")
+    # 拦截单引号、双引号、反引号、分号、注释符等注入危险字符
+    dangerous_chars = ["'", '"', "`", ";", "--", "/*", "*/"]
+    for ch in dangerous_chars:
+        if ch in value:
+            raise ValueError(f"输入包含非法字符：{ch}")
     return value
 
 
@@ -241,6 +247,8 @@ def login():
             # 标记会话为永久的
             session.permanent = True
             session["username"] = username
+            session["ip"] = client_ip
+            session["ua"] = request.headers.get("User-Agent", "")
             user_info = USERS[username]
             write_audit_log(client_ip, username, "SUCCESS", "密码校验通过")
             return render_template("index.html", user=user_info)
@@ -414,6 +422,8 @@ def upload():
             upload_count = 0
             upload_date = today_str
         upload_count += 1
+        if upload_count > MAX_DAILY_UPLOAD:
+            return render_template("upload.html", error=f"每日上传次数已达上限（{MAX_DAILY_UPLOAD}次）"), 429
         models.update_upload_count(username, upload_count, upload_date)
 
         # 生成文件访问 URL
@@ -457,10 +467,11 @@ def recharge():
     if not user:
         return redirect(url_for("login"))
 
-    amount = request.form.get("amount", type=float, default=0)
+    amount = request.form.get("amount", type=int, default=0)
     if amount <= 0:
         return "充值金额必须大于0", 400
 
+    # 整型金额运算，避免浮点精度误差
     user["balance"] = user["balance"] + amount
     models.save_user_balance(username, user["balance"])
     return redirect(url_for("profile"))
@@ -506,7 +517,7 @@ def change_password():
     # 更新密码（内存+DB持久化）
     new_hashed = hash_password(new_password)
     user["password"] = new_hashed
-    conn = sqlite3.connect(models.get_db_path())
+    conn = models.get_connection()
     cursor = conn.cursor()
     cursor.execute("UPDATE users SET password = ? WHERE username = ?", (new_hashed, username))
     conn.commit()
@@ -652,6 +663,35 @@ def fetch_url():
         return render_template("index.html", fetch_error=f"URL访问失败: {e.reason}")
     except Exception as e:
         return render_template("index.html", fetch_error=f"抓取出错: {str(e)}")
+
+
+@app.route("/ping", methods=["GET", "POST"])
+def ping():
+    """Ping网络诊断路由（需要登录，使用shlex.quote防注入）"""
+    if not session.get("username"):
+        return redirect(url_for("login"))
+
+    if request.method == "POST":
+        ip = request.form.get("ip", "").strip()
+        if not ip:
+            return render_template("ping.html", ping_output="请输入IP地址或域名")
+
+        # 使用shlex.quote对参数做转义处理，避免shell=True下的命令注入
+        try:
+            safe_ip = shlex.quote(ip)
+            cmd = f"ping -c 3 {safe_ip}"
+            output = subprocess.check_output(cmd, shell=True, stderr=subprocess.STDOUT, timeout=30)
+            result = output.decode("utf-8", errors="replace")
+        except subprocess.CalledProcessError as e:
+            result = e.output.decode("utf-8", errors="replace") if e.output else f"命令执行失败，返回码: {e.returncode}"
+        except subprocess.TimeoutExpired:
+            result = "Ping超时：30秒内未收到响应"
+        except Exception as e:
+            result = f"执行出错: {str(e)}"
+
+        return render_template("ping.html", ping_output=result, ping_ip=ip)
+
+    return render_template("ping.html")
 
 
 if __name__ == "__main__":
