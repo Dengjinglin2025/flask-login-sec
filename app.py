@@ -8,6 +8,7 @@ import logging
 import os
 import sqlite3
 import re
+import json
 import uuid
 import datetime as dt
 import models
@@ -19,6 +20,7 @@ import ipaddress
 import subprocess
 import platform
 import shlex
+import xml.etree.ElementTree as ET
 
 app = Flask(__name__)
 app.secret_key = os.environ.get("FLASK_SECRET_KEY", "flask-login-sec-2026-fallback-key")  # 优先读取环境变量，兼容兜底
@@ -692,6 +694,50 @@ def ping():
         return render_template("ping.html", ping_output=result, ping_ip=ip)
 
     return render_template("ping.html")
+
+
+@app.route("/xml-import", methods=["GET", "POST"])
+def xml_import():
+    """XML数据导入路由（已修复：禁用外部实体+删除文件读取+异常屏蔽）"""
+    if not session.get("username"):
+        return redirect(url_for("login"))
+
+    if request.method == "POST":
+        xml_data = request.form.get("xml_data", "").strip()
+        if not xml_data:
+            return render_template("xml_import.html", error="请输入XML数据")
+
+        # 【辅助防御1】关键字预检：快速拦截含DOCTYPE/ENTITY的恶意XML
+        # 使用正则精确匹配<!DOCTYPE和<!ENTITY结构，避免误杀内容中的普通关键字SYSTEM
+        xml_upper = xml_data.upper()
+        if re.search(r'<!DOCTYPE|<!ENTITY', xml_upper):
+            return render_template("xml_import.html", error="不支持包含DTD/外部实体引用的XML"), 400
+
+        try:
+            # 【根本修复】使用默认XML解析器（Python 3.x默认已禁用外部实体加载）
+            root = ET.fromstring(xml_data)
+
+            # 提取 user 节点的 name 和 email
+            users = []
+            for user_elem in root.findall(".//user"):
+                name_el = user_elem.find("name")
+                email_el = user_elem.find("email")
+                user_info = {}
+                if name_el is not None:
+                    user_info["name"] = name_el.text
+                if email_el is not None:
+                    user_info["email"] = email_el.text
+                if user_info:
+                    users.append(user_info)
+
+            result = {"status": "success", "users": users}
+            return render_template("xml_import.html", result=json.dumps(result, indent=2, ensure_ascii=False))
+
+        # 【辅助防御2】统一异常捕获，屏蔽原生Traceback和路径信息
+        except Exception:
+            return render_template("xml_import.html", error="XML解析失败，请检查输入格式"), 400
+
+    return render_template("xml_import.html")
 
 
 if __name__ == "__main__":

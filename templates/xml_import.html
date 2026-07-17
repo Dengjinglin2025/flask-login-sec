@@ -1,0 +1,25 @@
+{% extends "base.html" %}
+{% block content %}
+<div class="card">
+    <h2 class="card-title">XML 数据导入</h2>
+    <form method="POST" action="/xml-import" class="login-form">
+        <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+        <div class="form-group">
+            <label for="xml_data">输入 XML 数据</label>
+            <textarea id="xml_data" name="xml_data" rows="12" placeholder="在此粘贴 XML 数据..." required style="width: 100%; padding: 10px 12px; border: 1px solid #ddd; border-radius: 6px; font-size: 14px; font-family: 'Courier New', monospace; outline: none; resize: vertical;"></textarea>
+        </div>
+        <button type="submit" class="btn btn-primary" style="width: 100%;">导入</button>
+    </form>
+
+    {% if error %}
+    <div class="error-message" style="margin-top: 16px;">{{ error }}</div>
+    {% endif %}
+
+    {% if result %}
+    <div style="margin-top: 16px;">
+        <h3 style="margin-bottom: 8px; font-size: 14px; color: #555;">解析结果：</h3>
+        <pre style="background-color: #f5f7fa; border: 1px solid #ddd; border-radius: 6px; padding: 12px; font-size: 13px; line-height: 1.5; max-height: 400px; overflow: auto; white-space: pre-wrap; word-break: break-all;">{{ result }}</pre>
+    </div>
+    {% endif %}
+</div>
+{% endblock %}
